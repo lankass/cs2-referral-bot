@@ -1,0 +1,23 @@
+import asyncio
+from bot.news_poster import NewsPoster
+from telegram import Bot
+from telegram.constants import ParseMode
+
+async def test_promo():
+    bot = Bot('8592101404:AAGgqR2p1Ml8eYIwzJENzYaoCOUt1KYdbNg')
+    news_poster = NewsPoster()
+    
+    # Получаем промо-пост
+    message = await news_poster.create_promo_post()
+    
+    print(f"Отправляю промо:\n{message}\n")
+    
+    # Отправляем в канал
+    await bot.send_message(
+        chat_id='-1003739646266',
+        text=message,
+        parse_mode=ParseMode.HTML
+    )
+    print('✅ Промо опубликовано!')
+
+asyncio.run(test_promo())
