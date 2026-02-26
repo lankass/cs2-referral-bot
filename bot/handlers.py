@@ -1,28 +1,68 @@
 import logging
+import random
 from datetime import datetime
-from telegram import Update, InlineKeyboardButton, InlineKeyboardMarkup
-from telegram.ext import ContextTypes
-from telegram.constants import ParseMode
+from aiogram import Router, F
+from aiogram.types import Message, CallbackQuery, ChatJoinRequest, InlineKeyboardButton, InlineKeyboardMarkup, InputMediaPhoto, InputMediaVideo
+from aiogram.filters import Command, CommandStart
+from aiogram.enums import ParseMode
 from database.db import Database
-from bot.market_api import MarketAPI
-from config.settings import CHANNEL_ID, CHANNEL_USERNAME, REFERRALS_REQUIRED
+from bot.lis_skins_api import LisSkinsAPI
+from bot.text_rewriter import text_rewriter
+from bot.steam_linker import steam_linker
+from config.settings import CHANNEL_ID, CHANNEL_USERNAME, REFERRALS_REQUIRED, LIS_SKINS_API_KEY
 import re
+import asyncio
 
 logger = logging.getLogger(__name__)
 
-db = Database()
-market = MarketAPI()
+# Создаем роутер
+router = Router()
 
-async def start(update: Update, context: ContextTypes.DEFAULT_TYPE):
+db = Database()
+lis_api = LisSkinsAPI(LIS_SKINS_API_KEY)
+
+# Хранилище для медиагрупп
+media_groups = {}  # {media_group_id: [messages]}
+
+
+def clean_text(text: str) -> str:
+    """Очистка текста от ссылок, многоточий и мусора"""
+    if not text:
+        return text
+    
+    # Убираем "Читать дальше", "Подробнее" и т.д.
+    text = re.sub(r'(Читать дальше|Подробнее|Читать полностью|Read more).*', '', text, flags=re.IGNORECASE)
+    
+    # Убираем ссылки на источники
+    text = re.sub(r'(Источник|Source|Via):?\s*https?://\S+', '', text, flags=re.IGNORECASE)
+    text = re.sub(r'(Источник|Source|Via):?\s*@\w+', '', text, flags=re.IGNORECASE)
+    
+    # Убираем просто ссылки в конце текста
+    text = re.sub(r'\n+https?://\S+$', '', text)
+    
+    # Убираем многоточия в конце (обрезанный текст)
+    text = re.sub(r'\.{2,}$', '', text)
+    text = re.sub(r'\s*…+\s*$', '', text)
+    
+    # Убираем лишние переносы строк
+    text = re.sub(r'\n{3,}', '\n\n', text)
+    
+    # Убираем пробелы в конце
+    text = text.strip()
+    
+    return text
+
+@router.message(CommandStart())
+async def start(message: Message):
     """Обработчик команды /start"""
-    user = update.effective_user
+    user = message.from_user
     
     # Логируем информацию о сообщении для отладки
-    if update.message and update.message.forward_from_chat:
-        logger.info(f"Переслано из чата: ID={update.message.forward_from_chat.id}, Title={update.message.forward_from_chat.title}")
-        await update.message.reply_text(
-            f"ID канала: <code>{update.message.forward_from_chat.id}</code>\n"
-            f"Название: {update.message.forward_from_chat.title}",
+    if message.forward_from_chat:
+        logger.info(f"Переслано из чата: ID={message.forward_from_chat.id}, Title={message.forward_from_chat.title}")
+        await message.answer(
+            f"ID канала: <code>{message.forward_from_chat.id}</code>\n"
+            f"Название: {message.forward_from_chat.title}",
             parse_mode=ParseMode.HTML
         )
         return
@@ -35,196 +75,198 @@ async def start(update: Update, context: ContextTypes.DEFAULT_TYPE):
         await db.add_user(user.id, user.username, user.first_name, None)
     
     # Приветственное сообщение
-    keyboard = [
-        [InlineKeyboardButton("📊 Мой профиль", callback_data='profile')],
-        [InlineKeyboardButton("🔗 Реферальная ссылка", callback_data='referral')],
-        [InlineKeyboardButton("🔗 Указать Trade URL", callback_data='set_tradeurl')],
-        [InlineKeyboardButton("🎁 Получить скин", callback_data='claim')],
-        [InlineKeyboardButton("📢 Подписаться на канал", url=f"https://t.me/{CHANNEL_USERNAME}")],
-        [InlineKeyboardButton("❓ Помощь", callback_data='help')]
-    ]
-    reply_markup = InlineKeyboardMarkup(keyboard)
+    keyboard = InlineKeyboardMarkup(inline_keyboard=[
+        [InlineKeyboardButton(text="� Мой профиль", callback_data='profile')],
+        [InlineKeyboardButton(text="� Реферальная ссылка", callback_data='referral')],
+        [InlineKeyboardButton(text="🔗 Указать Trade URL", callback_data='set_tradeurl')],
+        [InlineKeyboardButton(text="🎁 Получить скин", callback_data='claim')],
+        [InlineKeyboardButton(text="📢 Подписаться на канал", url=f"https://t.me/{CHANNEL_USERNAME}")],
+        [InlineKeyboardButton(text="❓ Помощь", callback_data='help')]
+    ])
     
     welcome_text = (
-        f"👋 Привет, {user.first_name}!\n\n"
-        f"🎁 <b>Получи бесплатный скин CS2!</b>\n\n"
-        f"<b>Как это работает:</b>\n"
-        f"1️⃣ Подпишись на канал @{CHANNEL_USERNAME}\n"
-        f"2️⃣ Получи свою реферальную ссылку\n"
-        f"3️⃣ Отправь её друзьям\n"
-        f"4️⃣ Друзья подписываются по ссылке\n"
-        f"5️⃣ После {REFERRALS_REQUIRED} рефералов получи скин!\n\n"
-        f"💎 Скины до 10 рублей\n"
-        f"⚡️ Автоматическая выдача\n"
-        f"🔒 Без обмана"
+        f"Йоу, {user.first_name}! 👋\n\n"
+        f"🎁 <b>БЕСПЛАТНЫЕ СКИНЫ CS2!</b>\n\n"
+        f"<b>📋 Как получить скин:</b>\n\n"
+        f"<b>Шаг 1:</b> Подпишись на канал @{CHANNEL_USERNAME}\n"
+        f"(Без подписки бот не работает)\n\n"
+        f"<b>Шаг 2:</b> Получи свою реферальную ссылку\n"
+        f"Жми кнопку \"🔗 Реферальная ссылка\" ниже\n\n"
+        f"<b>Шаг 3:</b> Отправь ссылку друзьям\n"
+        f"В ВК, Discord, Telegram - куда угодно\n\n"
+        f"<b>Шаг 4:</b> Они переходят по ссылке\n"
+        f"Подписываются на канал → тебе засчитывается реферал\n\n"
+        f"<b>Шаг 5:</b> Набрал {REFERRALS_REQUIRED} рефералов?\n"
+        f"Укажи Trade URL и забирай скин! 🎯\n\n"
+        f"💎 <b>Что важно знать:</b>\n"
+        f"• Каждые {REFERRALS_REQUIRED} рефералов = 1 скин (бесконечно!)\n"
+        f"• Все автоматически, без обмана\n"
+        f"• Trade URL нужен для отправки скина\n\n"
+        f"<b>Где взять Trade URL:</b>\n"
+        f"Steam → Инвентарь → Обмен → \"Кто может отправить мне предложения обмена\" → Скопируй ссылку\n\n"
+        f"Го фармить скины! 🚀"
     )
     
-    await update.message.reply_text(
+    await message.answer(
         welcome_text,
-        reply_markup=reply_markup,
+        reply_markup=keyboard,
         parse_mode=ParseMode.HTML
     )
 
-async def profile(update: Update, context: ContextTypes.DEFAULT_TYPE):
+@router.callback_query(F.data == 'profile')
+async def profile(callback: CallbackQuery):
     """Показать профиль пользователя"""
-    query = update.callback_query
-    await query.answer()
+    await callback.answer()
     
-    user_id = query.from_user.id
+    user_id = callback.from_user.id
     user_data = await db.get_user(user_id)
     
     if not user_data:
-        await query.edit_message_text("❌ Пользователь не найден. Используй /start")
+        await callback.message.edit_text("❌ Пользователь не найден. Используй /start")
         return
     
     ref_count = await db.get_referral_count(user_id)
+    available_skins = await db.get_available_skins_count(user_id)
+    skins_claimed = user_data['skins_claimed']
     
     profile_text = (
-        f"👤 <b>Твой профиль</b>\n\n"
+        f"👤 <b>Твоя статистика</b>\n\n"
         f"🆔 ID: <code>{user_id}</code>\n"
-        f"👥 Рефералов: {ref_count}/{REFERRALS_REQUIRED}\n"
-        f"🎁 Скин получен: {'✅ Да' if user_data['skin_received'] else '❌ Нет'}\n"
-        f"🔗 Trade URL: {'✅ Указан' if user_data['trade_url'] else '❌ Не указан'}\n\n"
+        f"👥 Рефералов: {ref_count}\n"
+        f"🎁 Скинов получено: {skins_claimed}\n"
+        f"🎯 Доступно скинов: {available_skins}\n"
+        f"🔗 Trade URL: {'✅ Есть' if user_data['trade_url'] else '❌ Нету'}\n\n"
     )
     
-    if ref_count >= REFERRALS_REQUIRED and not user_data['skin_received']:
+    if available_skins > 0:
         if user_data['trade_url']:
-            profile_text += "🎉 <b>Ты можешь получить скин!</b>\n\nНажми кнопку ниже 👇"
+            profile_text += f"🎉 <b>КРАСАВА! Можешь забрать {available_skins} {'скин' if available_skins == 1 else 'скина'}!</b>\n\nЖми кнопку ниже 👇"
         else:
-            profile_text += "⚠️ <b>Укажи Trade URL для получения скина!</b>\n\nНажми кнопку ниже 👇"
-    elif ref_count < REFERRALS_REQUIRED:
-        profile_text += f"📈 Осталось пригласить: {REFERRALS_REQUIRED - ref_count} друзей"
+            profile_text += "⚠️ <b>Эй, укажи Trade URL!</b>\n\nБез него никак, жми кнопку 👇"
+    else:
+        refs_needed = 5 - (ref_count % 5)
+        profile_text += f"📈 Еще {refs_needed} {'друг' if refs_needed == 1 else 'друзей'} до следующего скина! 💪"
     
     keyboard = []
     
     # Добавляем кнопки в зависимости от статуса
-    if ref_count >= REFERRALS_REQUIRED and not user_data['skin_received']:
+    if available_skins > 0:
         if user_data['trade_url']:
-            keyboard.append([InlineKeyboardButton("🎁 Получить скин", callback_data='claim')])
+            keyboard.append([InlineKeyboardButton(text="🎁 Получить скин", callback_data='claim')])
         else:
-            keyboard.append([InlineKeyboardButton("🔗 Указать Trade URL", callback_data='set_tradeurl')])
+            keyboard.append([InlineKeyboardButton(text="🔗 Указать Trade URL", callback_data='set_tradeurl')])
     
-    keyboard.append([InlineKeyboardButton("🔗 Реферальная ссылка", callback_data='referral')])
-    keyboard.append([InlineKeyboardButton("🔙 Назад", callback_data='back')])
+    keyboard.append([InlineKeyboardButton(text="🔗 Реферальная ссылка", callback_data='referral')])
+    keyboard.append([InlineKeyboardButton(text="🔙 Назад", callback_data='back')])
     
-    reply_markup = InlineKeyboardMarkup(keyboard)
+    reply_markup = InlineKeyboardMarkup(inline_keyboard=keyboard)
     
-    await query.edit_message_text(
+    await callback.message.edit_text(
         profile_text,
         reply_markup=reply_markup,
         parse_mode=ParseMode.HTML
     )
 
-async def referral(update: Update, context: ContextTypes.DEFAULT_TYPE):
+@router.callback_query(F.data == 'referral')
+async def referral(callback: CallbackQuery):
     """Показать реферальную ссылку"""
-    query = update.callback_query
-    await query.answer()
+    await callback.answer()
     
-    user_id = query.from_user.id
+    user_id = callback.from_user.id
+    bot = callback.bot
     
-    # Создаем уникальную пригласительную ссылку для канала
-    try:
-        # Создаем invite link с именем пользователя и запросом на вступление
-        invite_link = await context.bot.create_chat_invite_link(
-            chat_id=CHANNEL_ID,
-            name=f"Реферал {user_id}",
-            creates_join_request=True  # Включаем запросы на вступление
-        )
-        
-        ref_link = invite_link.invite_link
-        
-        logger.info(f"Создана реферальная ссылка для {user_id}: {ref_link}")
-        
-    except Exception as e:
-        logger.error(f"Ошибка создания invite link: {e}")
-        ref_link = f"https://t.me/{CHANNEL_USERNAME}"
+    # Создаем реферальную ссылку через бота
+    bot_info = await bot.get_me()
+    ref_link = f"https://t.me/{bot_info.username}?start=ref_{user_id}"
+    logger.info(f"Создана реферальная ссылка для {user_id}: {ref_link}")
     
     ref_count = await db.get_referral_count(user_id)
+    user_data = await db.get_user(user_id)
+    skins_claimed = user_data['skins_claimed']
+    refs_to_next_skin = 5 - (ref_count % 5)
     
     ref_text = (
-        f"🔗 <b>Твоя реферальная ссылка:</b>\n\n"
+        f"🔗 <b>Твоя магическая ссылка:</b>\n\n"
         f"<code>{ref_link}</code>\n\n"
-        f"👥 Приглашено: {ref_count}/{REFERRALS_REQUIRED}\n\n"
-        f"📢 <b>Как это работает:</b>\n\n"
-        f"1️⃣ Отправь эту ссылку друзьям\n"
-        f"2️⃣ Друзья переходят по ссылке\n"
-        f"3️⃣ Нажимают \"Подписаться\"\n"
-        f"4️⃣ Реферал засчитывается автоматически! ✅\n\n"
-        f"После {REFERRALS_REQUIRED} рефералов ты получишь скин!"
+        f"👥 Притащил: {ref_count}\n"
+        f"🎁 Скинов получено: {skins_claimed}\n"
+        f"📊 До следующего скина: {refs_to_next_skin} {'чел' if refs_to_next_skin == 1 else 'челов'}\n\n"
+        f"📢 <b>Инструкция для чайников:</b>\n\n"
+        f"1️⃣ Кидай ссылку всем подряд\n"
+        f"2️⃣ Они переходят в бота\n"
+        f"3️⃣ Подписываются на канал\n"
+        f"4️⃣ Бот сам все считает ✅\n"
+        f"5️⃣ Каждые 5 рефералов = 1 скин!\n\n"
+        f"💎 <b>Бесконечная халява!</b> Приглашай сколько хочешь! 🚀"
     )
     
-    keyboard = [
-        [InlineKeyboardButton("📊 Мой профиль", callback_data='profile')],
-        [InlineKeyboardButton("🔙 Назад", callback_data='back')]
-    ]
-    reply_markup = InlineKeyboardMarkup(keyboard)
+    keyboard = InlineKeyboardMarkup(inline_keyboard=[
+        [InlineKeyboardButton(text="📊 Мой профиль", callback_data='profile')],
+        [InlineKeyboardButton(text="🔙 Назад", callback_data='back')]
+    ])
     
-    await query.edit_message_text(
+    await callback.message.edit_text(
         ref_text,
-        reply_markup=reply_markup,
+        reply_markup=keyboard,
         parse_mode=ParseMode.HTML
     )
 
-async def help_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
+@router.callback_query(F.data == 'help')
+async def help_command(callback: CallbackQuery):
     """Помощь"""
-    query = update.callback_query
-    if query:
-        await query.answer()
+    await callback.answer()
     
     help_text = (
-        "❓ <b>Помощь</b>\n\n"
-        "<b>Команды:</b>\n"
-        "/start - Начать работу с ботом\n"
-        "/profile - Твой профиль\n"
-        "/referral - Реферальная ссылка\n"
+        "❓ <b>Шпаргалка по боту</b>\n\n"
+        "<b>Команды (если кнопки не катят):</b>\n"
+        "/start - Запустить бота\n"
+        "/profile - Глянуть статистику\n"
+        "/referral - Взять реф-ссылку\n"
         "/tradeurl - Указать Trade URL\n"
-        "/claim - Получить скин\n"
-        "/help - Помощь\n\n"
-        "<b>Как получить Trade URL:</b>\n"
-        "1. Открой Steam\n"
-        "2. Инвентарь → Обмен → Кто может отправить мне предложения обмена\n"
-        "3. Скопируй ссылку\n"
-        "4. Отправь боту командой /tradeurl\n\n"
-        "💬 Поддержка: @admin"
+        "/claim - Забрать скин\n"
+        "/help - Эта штука\n\n"
+        "<b>Где взять Trade URL:</b>\n"
+        "1. Заходи в Steam\n"
+        "2. Инвентарь → Обмен → \"Кто может отправить мне предложения обмена\"\n"
+        "3. Копируй ссылку\n"
+        "4. Кидай боту: /tradeurl ТВОЯ_ССЫЛКА\n\n"
+        "💬 Есть вопросы? Пиши @LankaStar"
     )
     
-    keyboard = [[InlineKeyboardButton("🔙 Назад", callback_data='back')]]
-    reply_markup = InlineKeyboardMarkup(keyboard)
+    keyboard = InlineKeyboardMarkup(inline_keyboard=[
+        [InlineKeyboardButton(text="🔙 Назад", callback_data='back')]
+    ])
     
-    if query:
-        await query.edit_message_text(
-            help_text,
-            reply_markup=reply_markup,
-            parse_mode=ParseMode.HTML
-        )
-    else:
-        await update.message.reply_text(
-            help_text,
-            reply_markup=reply_markup,
-            parse_mode=ParseMode.HTML
-        )
+    await callback.message.edit_text(
+        help_text,
+        reply_markup=keyboard,
+        parse_mode=ParseMode.HTML
+    )
 
-async def set_trade_url(update: Update, context: ContextTypes.DEFAULT_TYPE):
+@router.message(Command('tradeurl'))
+async def set_trade_url(message: Message):
     """Установить Trade URL"""
-    user_id = update.effective_user.id
+    user_id = message.from_user.id
     
-    if not context.args:
-        await update.message.reply_text(
-            "❌ Укажи Trade URL после команды\n\n"
-            "Пример:\n"
+    # Получаем аргументы команды
+    args = message.text.split(maxsplit=1)
+    
+    if len(args) < 2:
+        await message.answer(
+            "❌ Эй, а где ссылка?\n\n"
+            "Пиши так:\n"
             "<code>/tradeurl https://steamcommunity.com/tradeoffer/new/?partner=123456&token=AbCdEfGh</code>",
             parse_mode=ParseMode.HTML
         )
         return
     
-    trade_url = context.args[0]
+    trade_url = args[1]
     
     # Валидация Trade URL
-    parsed = market.parse_trade_url(trade_url)
-    if not parsed:
-        await update.message.reply_text(
-            "❌ Неверный формат Trade URL\n\n"
-            "Правильный формат:\n"
+    if not ('partner=' in trade_url and 'token=' in trade_url):
+        await message.answer(
+            "❌ Чет не то, проверь ссылку!\n\n"
+            "Должно быть так:\n"
             "<code>https://steamcommunity.com/tradeoffer/new/?partner=123456&token=AbCdEfGh</code>",
             parse_mode=ParseMode.HTML
         )
@@ -232,385 +274,426 @@ async def set_trade_url(update: Update, context: ContextTypes.DEFAULT_TYPE):
     
     await db.update_trade_url(user_id, trade_url)
     
-    await update.message.reply_text(
-        "✅ Trade URL успешно сохранен!\n\n"
-        "Теперь ты можешь получить скин, когда наберешь нужное количество рефералов."
+    await message.answer(
+        "✅ Красава, сохранил!\n\n"
+        "Теперь как наберешь рефералов - сразу сможешь забрать скин 🎁"
     )
 
-async def set_trade_url_button(update: Update, context: ContextTypes.DEFAULT_TYPE):
+@router.callback_query(F.data == 'set_tradeurl')
+async def set_trade_url_button(callback: CallbackQuery):
     """Обработчик кнопки 'Указать Trade URL'"""
-    query = update.callback_query
-    await query.answer()
+    await callback.answer()
     
     help_text = (
-        "🔗 <b>Как указать Trade URL:</b>\n\n"
-        "<b>Шаг 1:</b> Открой Steam\n"
+        "🔗 <b>Как добавить Trade URL:</b>\n\n"
+        "<b>Шаг 1:</b> Открывай Steam\n"
         "<b>Шаг 2:</b> Инвентарь → Обмен → \"Кто может отправить мне предложения обмена\"\n"
-        "<b>Шаг 3:</b> Скопируй ссылку\n"
-        "<b>Шаг 4:</b> Отправь боту в формате:\n\n"
+        "<b>Шаг 3:</b> Копируй ссылку\n"
+        "<b>Шаг 4:</b> Пиши боту:\n\n"
         "<code>/tradeurl ТВОЯ_ССЫЛКА</code>\n\n"
-        "<b>Пример:</b>\n"
-        "<code>/tradeurl https://steamcommunity.com/tradeoffer/new/?partner=123456&token=AbCdEfGh</code>"
+        "<b>Пример (не копируй это!):</b>\n"
+        "<code>/tradeurl https://steamcommunity.com/tradeoffer/new/?partner=123456&token=AbCdEfGh</code>\n\n"
+        "Легко же! 😎"
     )
     
-    keyboard = [[InlineKeyboardButton("🔙 Назад", callback_data='back')]]
-    reply_markup = InlineKeyboardMarkup(keyboard)
+    keyboard = InlineKeyboardMarkup(inline_keyboard=[
+        [InlineKeyboardButton(text="🔙 Назад", callback_data='back')]
+    ])
     
-    await query.edit_message_text(
+    await callback.message.edit_text(
         help_text,
-        reply_markup=reply_markup,
+        reply_markup=keyboard,
         parse_mode=ParseMode.HTML
     )
 
-async def claim_skin(update: Update, context: ContextTypes.DEFAULT_TYPE):
+@router.message(Command('claim'))
+async def claim_skin(message: Message):
     """Получить скин"""
-    user_id = update.effective_user.id
+    user_id = message.from_user.id
     user_data = await db.get_user(user_id)
     
     if not user_data:
-        await update.message.reply_text("❌ Используй /start сначала")
+        await message.answer("❌ Используй /start сначала")
         return
     
-    # Проверки
-    if user_data['skin_received']:
-        await update.message.reply_text("❌ Ты уже получил скин!")
-        return
+    # Проверяем сколько скинов доступно
+    available_skins = await db.get_available_skins_count(user_id)
     
-    ref_count = await db.get_referral_count(user_id)
-    if ref_count < REFERRALS_REQUIRED:
-        await update.message.reply_text(
-            f"❌ Недостаточно рефералов!\n\n"
-            f"У тебя: {ref_count}/{REFERRALS_REQUIRED}\n"
-            f"Пригласи еще {REFERRALS_REQUIRED - ref_count} друзей"
+    if available_skins == 0:
+        ref_count = await db.get_referral_count(user_id)
+        refs_needed = 5 - (ref_count % 5)
+        await message.answer(
+            f"❌ Рановато!\n\n"
+            f"У тебя: {ref_count} рефералов\n"
+            f"Зови еще {refs_needed} {'чела' if refs_needed == 1 else 'челов'} 💪"
         )
         return
     
     if not user_data['trade_url']:
-        await update.message.reply_text(
-            "❌ Сначала укажи Trade URL\n\n"
-            "Используй команду /tradeurl"
+        await message.answer(
+            "❌ Стоп! Сначала Trade URL укажи\n\n"
+            "Пиши: /tradeurl ТВОЯ_ССЫЛКА"
         )
         return
     
-    # Получаем дешевые скины
-    await update.message.reply_text("⏳ Ищу доступные скины...")
-    
-    cheap_skins = await market.get_cheap_skins(limit=5)
-    
-    if not cheap_skins:
-        await update.message.reply_text(
-            "❌ К сожалению, сейчас нет доступных скинов\n"
-            "Попробуй позже"
+    # Парсим Trade URL
+    try:
+        partner = user_data['trade_url'].split('partner=')[1].split('&')[0]
+        token = user_data['trade_url'].split('token=')[1].split('&')[0]
+    except:
+        await message.answer(
+            "❌ Твой Trade URL битый, обнови его:\n"
+            "/tradeurl ТВОЯ_ССЫЛКА"
         )
         return
     
-    # Покупаем первый доступный скин
-    skin = cheap_skins[0]
-    parsed_url = market.parse_trade_url(user_data['trade_url'])
+    # Генерируем случайную цену от 5 до 10 рублей (в USD)
+    # 5 рублей ≈ 0.05 USD, 10 рублей ≈ 0.10 USD
+    min_price_usd = round(random.uniform(0.05, 0.10), 2)
+    max_price_usd = min_price_usd + 0.02  # Небольшой диапазон
     
-    await update.message.reply_text(
-        f"🎁 Покупаю скин: {skin['name']}\n"
-        f"💰 Цена: {skin['price']} ₽\n\n"
-        f"⏳ Подожди немного..."
+    await message.answer(
+        f"⏳ Ищу скин за ${min_price_usd}-${max_price_usd}...\n"
+        f"Подожди немного..."
     )
     
-    # Покупаем скин
-    custom_id = f"user_{user_id}_{int(datetime.now().timestamp())}"
-    result = await market.buy_skin(
-        skin['name'],
-        parsed_url['partner'],
-        parsed_url['token'],
-        custom_id,
-        skin['price']
-    )
-    
-    if result:
-        await db.mark_skin_received(user_id)
-        await db.add_skin_transaction(user_id, skin['name'], skin['price_kopeks'])
+    # Ищем доступные скины
+    try:
+        skins = await lis_api.get_cheap_skins(
+            game='csgo',
+            limit=20,
+            min_price=min_price_usd,
+            max_price=max_price_usd
+        )
         
-        await update.message.reply_text(
-            f"✅ <b>Скин успешно куплен!</b>\n\n"
-            f"🎁 Предмет: {skin['name']}\n"
-            f"💰 Цена: {skin['price']} ₽\n\n"
-            f"📬 Трейд отправлен на твой Steam аккаунт\n"
-            f"Проверь предложения обмена в Steam!\n\n"
-            f"🎉 Спасибо за использование бота!",
-            parse_mode=ParseMode.HTML
+        if not skins:
+            # Пробуем расширить диапазон
+            skins = await lis_api.get_cheap_skins(
+                game='csgo',
+                limit=20,
+                min_price=0.05,
+                max_price=0.15
+            )
+        
+        if not skins:
+            await message.answer(
+                "❌ К сожалению, сейчас нет доступных скинов в нужном диапазоне\n"
+                "Попробуй через пару минут"
+            )
+            return
+        
+        # Выбираем случайный скин
+        skin = random.choice(skins)
+        
+        await message.answer(
+            f"🎁 Покупаю скин: {skin['name']}\n"
+            f"💰 Цена: ${skin['price']}\n\n"
+            f"⏳ Подожди немного..."
         )
-    else:
-        await update.message.reply_text(
-            "❌ Ошибка при покупке скина\n"
-            "Попробуй позже или обратись в поддержку"
+        
+        # Покупаем скин
+        custom_id = f"user_{user_id}_{int(datetime.now().timestamp())}"
+        purchase = await lis_api.buy_skins(
+            skin_ids=[skin['id']],
+            partner=partner,
+            token=token,
+            max_price=skin['price'] + 0.01,
+            custom_id=custom_id,
+            skip_unavailable=True
+        )
+        
+        if purchase and purchase.get('purchase_id'):
+            # Отмечаем что скин получен
+            await db.mark_skin_received(user_id)
+            
+            # Сохраняем транзакцию (цена в копейках)
+            price_rub = int(skin['price'] * 100)  # USD в копейки (примерно)
+            await db.add_skin_transaction(
+                user_id, 
+                skin['name'], 
+                price_rub,
+                str(purchase['purchase_id'])
+            )
+            
+            # Получаем статус скина
+            skin_status = purchase['skins'][0] if purchase.get('skins') else {}
+            status_text = skin_status.get('status', 'processing')
+            
+            success_msg = (
+                f"✅ <b>КРАСАВА! Скин куплен!</b>\n\n"
+                f"🎁 Предмет: {skin['name']}\n"
+                f"💰 Цена: ${skin['price']}\n"
+                f"📦 Статус: {status_text}\n\n"
+            )
+            
+            if status_text == 'processing':
+                success_msg += (
+                    f"📬 Трейд отправляется на твой Steam!\n"
+                    f"Проверь предложения обмена через пару минут\n\n"
+                )
+            elif status_text == 'wait_unlock':
+                unlock_date = skin_status.get('unlock_at', 'скоро')
+                success_msg += (
+                    f"🔒 Скин в холде до: {unlock_date}\n"
+                    f"После разблокировки автоматически отправится тебе\n\n"
+                )
+            
+            success_msg += (
+                f"🎉 Спасибо за использование бота!\n"
+                f"💬 Есть вопросы? Пиши @LankaStar"
+            )
+            
+            await message.answer(success_msg, parse_mode=ParseMode.HTML)
+            
+            logger.info(f"Скин успешно куплен для {user_id}: {skin['name']} (${skin['price']})")
+            
+        else:
+            await message.answer(
+                "❌ Ошибка при покупке скина\n"
+                "Возможно скин уже купили. Попробуй еще раз через минуту"
+            )
+            logger.error(f"Ошибка покупки скина для {user_id}: {purchase}")
+            
+    except Exception as e:
+        logger.error(f"Ошибка в claim_skin: {e}")
+        await message.answer(
+            "❌ Произошла ошибка при покупке\n"
+            "Попробуй позже или обратись в поддержку @LankaStar"
         )
 
-async def claim_skin_button(update: Update, context: ContextTypes.DEFAULT_TYPE):
+@router.callback_query(F.data == 'claim')
+async def claim_skin_button(callback: CallbackQuery):
     """Обработчик кнопки 'Получить скин'"""
-    query = update.callback_query
-    await query.answer()
+    await callback.answer()
     
-    user_id = query.from_user.id
+    user_id = callback.from_user.id
     user_data = await db.get_user(user_id)
     
     if not user_data:
-        await query.edit_message_text("❌ Используй /start сначала")
+        await callback.message.edit_text("❌ Используй /start сначала")
         return
     
-    # Проверки
-    if user_data['skin_received']:
-        await query.edit_message_text("❌ Ты уже получил скин!")
-        return
+    # Проверяем сколько скинов доступно
+    available_skins = await db.get_available_skins_count(user_id)
     
-    ref_count = await db.get_referral_count(user_id)
-    if ref_count < REFERRALS_REQUIRED:
-        keyboard = [[InlineKeyboardButton("🔙 Назад", callback_data='back')]]
-        reply_markup = InlineKeyboardMarkup(keyboard)
+    if available_skins == 0:
+        ref_count = await db.get_referral_count(user_id)
+        refs_needed = 5 - (ref_count % 5)
+        keyboard = InlineKeyboardMarkup(inline_keyboard=[
+            [InlineKeyboardButton(text="🔙 Назад", callback_data='back')]
+        ])
         
-        await query.edit_message_text(
-            f"❌ Недостаточно рефералов!\n\n"
-            f"У тебя: {ref_count}/{REFERRALS_REQUIRED}\n"
-            f"Пригласи еще {REFERRALS_REQUIRED - ref_count} друзей",
-            reply_markup=reply_markup
+        await callback.message.edit_text(
+            f"❌ Рановато, бро!\n\n"
+            f"У тебя: {ref_count} рефералов\n"
+            f"Зови еще {refs_needed} {'чела' if refs_needed == 1 else 'челов'} 💪",
+            reply_markup=keyboard
         )
         return
     
     if not user_data['trade_url']:
-        keyboard = [
-            [InlineKeyboardButton("🔗 Указать Trade URL", callback_data='set_tradeurl')],
-            [InlineKeyboardButton("🔙 Назад", callback_data='back')]
-        ]
-        reply_markup = InlineKeyboardMarkup(keyboard)
+        keyboard = InlineKeyboardMarkup(inline_keyboard=[
+            [InlineKeyboardButton(text="🔗 Указать Trade URL", callback_data='set_tradeurl')],
+            [InlineKeyboardButton(text="🔙 Назад", callback_data='back')]
+        ])
         
-        await query.edit_message_text(
-            "❌ Сначала укажи Trade URL\n\n"
-            "Нажми кнопку ниже 👇",
-            reply_markup=reply_markup
+        await callback.message.edit_text(
+            "❌ Стоп! Сначала Trade URL укажи\n\n"
+            "Жми кнопку 👇",
+            reply_markup=keyboard
         )
         return
     
-    # Отмечаем что скин получен
-    await db.mark_skin_received(user_id)
+    # Парсим Trade URL
+    try:
+        partner = user_data['trade_url'].split('partner=')[1].split('&')[0]
+        token = user_data['trade_url'].split('token=')[1].split('&')[0]
+    except:
+        keyboard = InlineKeyboardMarkup(inline_keyboard=[
+            [InlineKeyboardButton(text="🔗 Обновить Trade URL", callback_data='set_tradeurl')],
+            [InlineKeyboardButton(text="🔙 Назад", callback_data='back')]
+        ])
+        
+        await callback.message.edit_text(
+            "❌ Твой Trade URL битый, обнови его",
+            reply_markup=keyboard
+        )
+        return
     
-    keyboard = [[InlineKeyboardButton("🏠 Главное меню", callback_data='back')]]
-    reply_markup = InlineKeyboardMarkup(keyboard)
+    # Генерируем случайную цену от 5 до 10 рублей (в USD)
+    min_price_usd = round(random.uniform(0.05, 0.10), 2)
+    max_price_usd = min_price_usd + 0.02
     
-    # Выдаем инструкцию
-    await query.edit_message_text(
-        f"✅ <b>Поздравляем!</b>\n\n"
-        f"🎁 Ты заработал право на скин стоимостью 5-10 рублей!\n\n"
-        f"📋 <b>Инструкция:</b>\n"
-        f"1. Перейди на сайт: https://market.csgo.com\n"
-        f"2. Войди через Steam\n"
-        f"3. Выбери скин от 5 до 10 рублей\n"
-        f"4. Напиши админу @LankaStar с твоим Trade URL\n"
-        f"5. Админ отправит тебе скин!\n\n"
-        f"🔗 <b>Твой Trade URL:</b>\n"
-        f"<code>{user_data['trade_url']}</code>\n\n"
-        f"🎉 Спасибо за использование бота!",
-        reply_markup=reply_markup,
-        parse_mode=ParseMode.HTML
+    await callback.message.edit_text(
+        f"⏳ Ищу скин за ${min_price_usd}-${max_price_usd}...\n"
+        f"Подожди немного..."
     )
+    
+    # Ищем доступные скины
+    try:
+        skins = await lis_api.get_cheap_skins(
+            game='csgo',
+            limit=20,
+            min_price=min_price_usd,
+            max_price=max_price_usd
+        )
+        
+        if not skins:
+            # Пробуем расширить диапазон
+            skins = await lis_api.get_cheap_skins(
+                game='csgo',
+                limit=20,
+                min_price=0.05,
+                max_price=0.15
+            )
+        
+        if not skins:
+            keyboard = InlineKeyboardMarkup(inline_keyboard=[
+                [InlineKeyboardButton(text="🔄 Попробовать снова", callback_data='claim')],
+                [InlineKeyboardButton(text="🔙 Назад", callback_data='back')]
+            ])
+            
+            await callback.message.edit_text(
+                "❌ К сожалению, сейчас нет доступных скинов\n"
+                "Попробуй через пару минут",
+                reply_markup=keyboard
+            )
+            return
+        
+        # Выбираем случайный скин
+        skin = random.choice(skins)
+        
+        await callback.message.edit_text(
+            f"🎁 Покупаю скин: {skin['name']}\n"
+            f"💰 Цена: ${skin['price']}\n\n"
+            f"⏳ Подожди немного..."
+        )
+        
+        # Покупаем скин
+        custom_id = f"user_{user_id}_{int(datetime.now().timestamp())}"
+        purchase = await lis_api.buy_skins(
+            skin_ids=[skin['id']],
+            partner=partner,
+            token=token,
+            max_price=skin['price'] + 0.01,
+            custom_id=custom_id,
+            skip_unavailable=True
+        )
+        
+        if purchase and purchase.get('purchase_id'):
+            # Отмечаем что скин получен
+            await db.mark_skin_received(user_id)
+            
+            # Сохраняем транзакцию
+            price_rub = int(skin['price'] * 100)
+            await db.add_skin_transaction(
+                user_id, 
+                skin['name'], 
+                price_rub,
+                str(purchase['purchase_id'])
+            )
+            
+            # Получаем статус скина
+            skin_status = purchase['skins'][0] if purchase.get('skins') else {}
+            status_text = skin_status.get('status', 'processing')
+            
+            success_msg = (
+                f"✅ <b>КРАСАВА! Скин куплен!</b>\n\n"
+                f"🎁 Предмет: {skin['name']}\n"
+                f"💰 Цена: ${skin['price']}\n"
+                f"📦 Статус: {status_text}\n\n"
+            )
+            
+            if status_text == 'processing':
+                success_msg += (
+                    f"📬 Трейд отправляется на твой Steam!\n"
+                    f"Проверь предложения обмена через пару минут\n\n"
+                )
+            elif status_text == 'wait_unlock':
+                success_msg += (
+                    f"🔒 Скин в холде, после разблокировки\n"
+                    f"автоматически отправится тебе\n\n"
+                )
+            
+            success_msg += (
+                f"🎉 Спасибо за использование бота!\n"
+                f"💬 Есть вопросы? Пиши @LankaStar"
+            )
+            
+            keyboard = InlineKeyboardMarkup(inline_keyboard=[
+                [InlineKeyboardButton(text="🏠 Главное меню", callback_data='back')]
+            ])
+            
+            await callback.message.edit_text(success_msg, reply_markup=keyboard, parse_mode=ParseMode.HTML)
+            
+            logger.info(f"Скин успешно куплен для {user_id}: {skin['name']} (${skin['price']})")
+            
+        else:
+            keyboard = InlineKeyboardMarkup(inline_keyboard=[
+                [InlineKeyboardButton(text="🔄 Попробовать снова", callback_data='claim')],
+                [InlineKeyboardButton(text="🔙 Назад", callback_data='back')]
+            ])
+            
+            await callback.message.edit_text(
+                "❌ Ошибка при покупке скина\n"
+                "Возможно скин уже купили. Попробуй еще раз",
+                reply_markup=keyboard
+            )
+            logger.error(f"Ошибка покупки скина для {user_id}: {purchase}")
+            
+    except Exception as e:
+        logger.error(f"Ошибка в claim_skin_button: {e}")
+        
+        keyboard = InlineKeyboardMarkup(inline_keyboard=[
+            [InlineKeyboardButton(text="🔄 Попробовать снова", callback_data='claim')],
+            [InlineKeyboardButton(text="🔙 Назад", callback_data='back')]
+        ])
+        
+        await callback.message.edit_text(
+            "❌ Произошла ошибка при покупке\n"
+            "Попробуй позже или обратись в поддержку @LankaStar",
+            reply_markup=keyboard
+        )
 
-async def back_button(update: Update, context: ContextTypes.DEFAULT_TYPE):
+@router.callback_query(F.data == 'back')
+async def back_button(callback: CallbackQuery):
     """Кнопка назад"""
-    query = update.callback_query
-    await query.answer()
+    await callback.answer()
     
-    keyboard = [
-        [InlineKeyboardButton("📊 Мой профиль", callback_data='profile')],
-        [InlineKeyboardButton("🔗 Реферальная ссылка", callback_data='referral')],
-        [InlineKeyboardButton("🔗 Указать Trade URL", callback_data='set_tradeurl')],
-        [InlineKeyboardButton("🎁 Получить скин", callback_data='claim')],
-        [InlineKeyboardButton("📢 Подписаться на канал", url=f"https://t.me/{CHANNEL_USERNAME}")],
-        [InlineKeyboardButton("❓ Помощь", callback_data='help')]
-    ]
-    reply_markup = InlineKeyboardMarkup(keyboard)
+    keyboard = InlineKeyboardMarkup(inline_keyboard=[
+        [InlineKeyboardButton(text="📊 Мой профиль", callback_data='profile')],
+        [InlineKeyboardButton(text="🔗 Реферальная ссылка", callback_data='referral')],
+        [InlineKeyboardButton(text="🔗 Указать Trade URL", callback_data='set_tradeurl')],
+        [InlineKeyboardButton(text="🎁 Получить скин", callback_data='claim')],
+        [InlineKeyboardButton(text="📢 Подписаться на канал", url=f"https://t.me/{CHANNEL_USERNAME}")],
+        [InlineKeyboardButton(text="❓ Помощь", callback_data='help')]
+    ])
     
-    await query.edit_message_text(
+    await callback.message.edit_text(
         "🏠 <b>Главное меню</b>\n\n"
         "Выбери действие:",
-        reply_markup=reply_markup,
+        reply_markup=keyboard,
         parse_mode=ParseMode.HTML
     )
 
-async def register_referral(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    """Регистрация реферала по команде /ref"""
-    user = update.effective_user
-    
-    if not context.args:
-        await update.message.reply_text(
-            "❌ Укажи ID реферера после команды\n\n"
-            "Пример: <code>/ref 123456789</code>\n\n"
-            "Этот ID тебе должен дать человек, который тебя пригласил.",
-            parse_mode=ParseMode.HTML
-        )
-        return
-    
-    try:
-        referrer_id = int(context.args[0])
-    except ValueError:
-        await update.message.reply_text("❌ Неверный формат ID")
-        return
-    
-    # Проверяем что это не сам себя
-    if referrer_id == user.id:
-        await update.message.reply_text("❌ Нельзя указать свой собственный ID!")
-        return
-    
-    # Проверяем существует ли пользователь
-    user_data = await db.get_user(user.id)
-    
-    if not user_data:
-        # Создаем пользователя
-        await db.add_user(user.id, user.username, user.first_name, referrer_id)
-    
-    # Проверяем что реферал еще не засчитан
-    user_data = await db.get_user(user.id)
-    if user_data and user_data['referrer_id']:
-        await update.message.reply_text(
-            "❌ У тебя уже есть реферер! Нельзя изменить."
-        )
-        return
-    
-    # Проверяем подписку на канал
-    try:
-        member = await context.bot.get_chat_member(CHANNEL_ID, user.id)
-        
-        if member.status not in ['member', 'administrator', 'creator']:
-            await update.message.reply_text(
-                f"❌ Сначала подпишись на канал @{CHANNEL_USERNAME}!\n\n"
-                f"После подписки используй команду снова.",
-                reply_markup=InlineKeyboardMarkup([[
-                    InlineKeyboardButton("📢 Подписаться", url=f"https://t.me/{CHANNEL_USERNAME}")
-                ]])
-            )
-            return
-    except Exception as e:
-        logger.error(f"Ошибка проверки подписки: {e}")
-        await update.message.reply_text(
-            "❌ Не могу проверить подписку. Убедись что ты подписан на канал."
-        )
-        return
-    
-    # Проверяем существует ли реферер
-    referrer_data = await db.get_user(referrer_id)
-    if not referrer_data:
-        await update.message.reply_text("❌ Реферер с таким ID не найден")
-        return
-    
-    # Добавляем реферала
-    success = await db.add_referral(referrer_id, user.id)
-    
-    if success:
-        ref_count = await db.get_referral_count(referrer_id)
-        
-        # Уведомляем реферера
-        try:
-            await context.bot.send_message(
-                referrer_id,
-                f"🎉 <b>Новый реферал!</b>\n\n"
-                f"👤 {user.first_name} (@{user.username or 'без username'}) подписался по твоей ссылке!\n\n"
-                f"👥 Всего рефералов: {ref_count}/{REFERRALS_REQUIRED}\n"
-                f"{'🎁 Ты можешь получить скин! Используй /claim' if ref_count >= REFERRALS_REQUIRED else f'📈 Осталось: {REFERRALS_REQUIRED - ref_count}'}",
-                parse_mode=ParseMode.HTML
-            )
-        except Exception as e:
-            logger.error(f"Ошибка отправки уведомления: {e}")
-        
-        # Уведомляем нового пользователя
-        await update.message.reply_text(
-            f"✅ <b>Отлично!</b>\n\n"
-            f"Реферал засчитан для пользователя {referrer_data['first_name']}!\n"
-            f"Теперь ты тоже можешь приглашать друзей и получать скины.\n\n"
-            f"Используй /start чтобы начать.",
-            parse_mode=ParseMode.HTML
-        )
-    else:
-        await update.message.reply_text(
-            "❌ Реферал уже был засчитан ранее"
-        )
-
-async def handle_chat_member(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    """Обработчик новых участников канала"""
-    try:
-        # Получаем информацию о новом участнике
-        chat_member_update = update.chat_member
-        
-        if not chat_member_update:
-            return
-        
-        # Проверяем что это наш канал
-        if str(chat_member_update.chat.id) != str(CHANNEL_ID).replace('@', ''):
-            return
-        
-        new_member = chat_member_update.new_chat_member
-        old_member = chat_member_update.old_chat_member
-        user = chat_member_update.from_user
-        
-        # Проверяем что пользователь подписался (не был участником, стал участником)
-        if old_member.status in ['left', 'kicked'] and new_member.status in ['member', 'administrator', 'creator']:
-            # Пользователь подписался!
-            logger.info(f"Новый участник канала: {user.id} ({user.first_name})")
-            
-            # Получаем invite link через который подписался
-            invite_link = chat_member_update.invite_link
-            
-            if invite_link and invite_link.name:
-                # Извлекаем ID реферера из имени ссылки
-                # Формат: "Реферал 123456789"
-                try:
-                    referrer_id = int(invite_link.name.split()[-1])
-                    
-                    # Проверяем что пользователь еще не зарегистрирован
-                    user_data = await db.get_user(user.id)
-                    
-                    if not user_data:
-                        # Регистрируем нового пользователя
-                        await db.add_user(user.id, user.username, user.first_name, referrer_id)
-                    
-                    # Добавляем реферала
-                    success = await db.add_referral(referrer_id, user.id)
-                    
-                    if success:
-                        ref_count = await db.get_referral_count(referrer_id)
-                        
-                        # Уведомляем реферера
-                        await context.bot.send_message(
-                            referrer_id,
-                            f"🎉 <b>Новый реферал!</b>\n\n"
-                            f"👤 {user.first_name} (@{user.username or 'без username'}) подписался по твоей ссылке!\n\n"
-                            f"👥 Всего рефералов: {ref_count}/{REFERRALS_REQUIRED}\n"
-                            f"{'🎁 Ты можешь получить скин! Используй /claim' if ref_count >= REFERRALS_REQUIRED else f'📈 Осталось: {REFERRALS_REQUIRED - ref_count}'}",
-                            parse_mode=ParseMode.HTML
-                        )
-                        
-                        logger.info(f"Реферал засчитан: {user.id} -> {referrer_id}")
-                        
-                except Exception as e:
-                    logger.error(f"Ошибка обработки реферала: {e}")
-                    
-    except Exception as e:
-        logger.error(f"Ошибка в handle_chat_member: {e}")
-
-async def handle_chat_join_request(update: Update, context: ContextTypes.DEFAULT_TYPE):
+# СТАРЫЙ ОБРАБОТЧИК - НЕ ИСПОЛЬЗУЕТСЯ
+# @router.chat_join_request()
+async def handle_chat_join_request(chat_join_request: ChatJoinRequest):
     """Обработчик запросов на вступление в канал"""
     try:
-        join_request = update.chat_join_request
-        
-        if not join_request:
-            return
-        
         # Проверяем что это наш канал
-        if str(join_request.chat.id) != str(CHANNEL_ID).replace('@', ''):
+        if str(chat_join_request.chat.id) != str(CHANNEL_ID).replace('@', ''):
             return
         
-        user = join_request.from_user
-        invite_link = join_request.invite_link
+        user = chat_join_request.from_user
+        invite_link = chat_join_request.invite_link
+        bot = chat_join_request.bot
         
         logger.info(f"Запрос на вступление от: {user.id} ({user.first_name})")
         
         # Автоматически одобряем запрос
-        await context.bot.approve_chat_join_request(
-            chat_id=join_request.chat.id,
+        await bot.approve_chat_join_request(
+            chat_id=chat_join_request.chat.id,
             user_id=user.id
         )
         
@@ -636,12 +719,12 @@ async def handle_chat_join_request(update: Update, context: ContextTypes.DEFAULT
                     ref_count = await db.get_referral_count(referrer_id)
                     
                     # Уведомляем реферера
-                    await context.bot.send_message(
+                    await bot.send_message(
                         referrer_id,
-                        f"🎉 <b>Новый реферал!</b>\n\n"
-                        f"👤 {user.first_name} (@{user.username or 'без username'}) подписался по твоей ссылке!\n\n"
-                        f"👥 Всего рефералов: {ref_count}/{REFERRALS_REQUIRED}\n"
-                        f"{'🎁 Ты можешь получить скин! Используй /claim' if ref_count >= REFERRALS_REQUIRED else f'📈 Осталось: {REFERRALS_REQUIRED - ref_count}'}",
+                        f"🎉 <b>ГОУ! Новый реферал!</b>\n\n"
+                        f"👤 {user.first_name} (@{user.username or 'без username'}) зашел по твоей ссылке!\n\n"
+                        f"� Всего рефералов: {ref_count}/{REFERRALS_REQUIRED}\n"
+                        f"{'🎁 КРАСАВА! Можешь забрать скин! Жми /claim' if ref_count >= REFERRALS_REQUIRED else f'📈 Еще чуть-чуть: {REFERRALS_REQUIRED - ref_count} 💪'}",
                         parse_mode=ParseMode.HTML
                     )
                     
@@ -653,26 +736,444 @@ async def handle_chat_join_request(update: Update, context: ContextTypes.DEFAULT
     except Exception as e:
         logger.error(f"Ошибка в handle_chat_join_request: {e}")
 
-async def test_api_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
+@router.message(Command('test_api'))
+async def test_api_command(message: Message):
     """Тестирование API market.csgo.com"""
-    user_id = update.effective_user.id
+    user_id = message.from_user.id
     
     # Только для админа
     if user_id != 733295336:
         return
     
-    await update.message.reply_text("⏳ Проверяю API...")
+    await message.answer("⏳ Проверяю LIS-SKINS API...")
     
-    result = await market.test_api()
+    try:
+        # Проверяем баланс
+        balance = await lis_api.get_balance()
+        
+        # Получаем дешевые скины
+        skins = await lis_api.get_cheap_skins(limit=5, min_price=0.05, max_price=0.15)
+        
+        msg = "🔍 <b>Результаты проверки LIS-SKINS API:</b>\n\n"
+        msg += f"💰 Баланс: ${balance}\n\n"
+        
+        if skins:
+            msg += f"🎁 Найдено скинов: {len(skins)}\n\n"
+            for i, skin in enumerate(skins[:5], 1):
+                unlock_status = "🔓" if not skin.get('unlock_at') else "🔒"
+                msg += f"{i}. {unlock_status} {skin['name']}\n"
+                msg += f"   💵 ${skin['price']} (ID: {skin['id']})\n\n"
+        else:
+            msg += "❌ Скины не найдены\n"
+        
+        await message.answer(msg, parse_mode=ParseMode.HTML)
+        
+    except Exception as e:
+        await message.answer(f"❌ Ошибка: {e}", parse_mode=ParseMode.HTML)
+        logger.error(f"Ошибка в test_api: {e}")
+
+
+# ===== НОВАЯ РЕФЕРАЛЬНАЯ СИСТЕМА =====
+
+@router.callback_query(F.data == 'check_subscription')
+async def check_subscription(callback: CallbackQuery):
+    """Проверка подписки на канал"""
+    await callback.answer()
     
-    message = "🔍 <b>Результаты проверки API:</b>\n\n"
-    message += f"💰 Баланс: {result['balance']} RUB\n\n"
+    user_id = callback.from_user.id
+    bot = callback.bot
     
-    if result['cheap_skins']:
-        message += f"🎁 Найдено скинов (5-10 RUB): {len(result['cheap_skins'])}\n\n"
-        for i, skin in enumerate(result['cheap_skins'][:3], 1):
-            message += f"{i}. {skin['name']}\n   💵 {skin['price']} RUB\n\n"
+    # Проверяем подписку
+    try:
+        member = await bot.get_chat_member(chat_id=CHANNEL_ID, user_id=user_id)
+        is_subscribed = member.status in ['member', 'administrator', 'creator']
+    except:
+        is_subscribed = False
+    
+    if not is_subscribed:
+        # Все еще не подписан
+        await callback.message.edit_text(
+            "❌ Эй, ты еще не подписался!\n\n"
+            "Подпишись на канал и жми \"Проверить подписку\" снова 👇",
+            reply_markup=InlineKeyboardMarkup(inline_keyboard=[
+                [InlineKeyboardButton(text="📢 Подписаться на канал", url=f"https://t.me/{CHANNEL_USERNAME}")],
+                [InlineKeyboardButton(text="✅ Проверить подписку", callback_data='check_subscription')]
+            ]),
+            parse_mode=ParseMode.HTML
+        )
+        return
+    
+    # Подписан! Проверяем реферера
+    user_data = await db.get_user(user_id)
+    referrer_id = user_data['referrer_id'] if user_data else None
+    
+    if referrer_id:
+        # Засчитываем реферала
+        success = await db.add_referral(referrer_id, user_id)
+        if success:
+            ref_count = await db.get_referral_count(referrer_id)
+            available_skins = await db.get_available_skins_count(referrer_id)
+            refs_to_next = 5 - (ref_count % 5)
+            
+            # Уведомляем реферера
+            try:
+                notify_text = (
+                    f"🎉 <b>ГОУ! Новый реферал!</b>\n\n"
+                    f"👤 {callback.from_user.first_name} (@{callback.from_user.username or 'без username'}) подписался по твоей ссылке!\n\n"
+                    f"👥 Всего рефералов: {ref_count}\n"
+                )
+                
+                if available_skins > 0:
+                    notify_text += f"🎁 <b>КРАСАВА! Можешь забрать {available_skins} {'скин' if available_skins == 1 else 'скина'}!</b> Жми /claim"
+                else:
+                    notify_text += f"📈 Еще {refs_to_next} {'чел' if refs_to_next == 1 else 'челов'} до следующего скина! 💪"
+                
+                await bot.send_message(
+                    referrer_id,
+                    notify_text,
+                    parse_mode=ParseMode.HTML
+                )
+                logger.info(f"Реферал засчитан: {user_id} -> {referrer_id}")
+            except Exception as e:
+                logger.error(f"Ошибка отправки уведомления рефереру: {e}")
+    
+    # Показываем главное меню
+    keyboard = InlineKeyboardMarkup(inline_keyboard=[
+        [InlineKeyboardButton(text="📊 Мой профиль", callback_data='profile')],
+        [InlineKeyboardButton(text="🔗 Реферальная ссылка", callback_data='referral')],
+        [InlineKeyboardButton(text="🔗 Указать Trade URL", callback_data='set_tradeurl')],
+        [InlineKeyboardButton(text="🎁 Получить скин", callback_data='claim')],
+        [InlineKeyboardButton(text="❓ Помощь", callback_data='help')]
+    ])
+    
+    await callback.message.edit_text(
+        f"✅ <b>Отлично, {callback.from_user.first_name}!</b>\n\n"
+        f"Теперь ты можешь пользоваться ботом!\n\n"
+        f"Хватай свою реферальную ссылку и зови друзей 🚀",
+        reply_markup=keyboard,
+        parse_mode=ParseMode.HTML
+    )
+
+
+# Команды для меню бота
+
+@router.message(Command('profile'))
+async def profile_command(message: Message):
+    """Команда /profile"""
+    user_id = message.from_user.id
+    user_data = await db.get_user(user_id)
+    
+    if not user_data:
+        await message.answer("❌ Пользователь не найден. Используй /start")
+        return
+    
+    ref_count = await db.get_referral_count(user_id)
+    available_skins = await db.get_available_skins_count(user_id)
+    skins_claimed = user_data['skins_claimed']
+    
+    profile_text = (
+        f"👤 <b>Твоя статистика</b>\n\n"
+        f"🆔 ID: <code>{user_id}</code>\n"
+        f"👥 Рефералов: {ref_count}\n"
+        f"🎁 Скинов получено: {skins_claimed}\n"
+        f"🎯 Доступно скинов: {available_skins}\n"
+        f"🔗 Trade URL: {'✅ Есть' if user_data['trade_url'] else '❌ Нету'}\n\n"
+    )
+    
+    if available_skins > 0:
+        if user_data['trade_url']:
+            profile_text += f"🎉 <b>КРАСАВА! Можешь забрать {available_skins} {'скин' if available_skins == 1 else 'скина'}!</b>\n\nЖми /claim"
+        else:
+            profile_text += "⚠️ <b>Эй, укажи Trade URL!</b>\n\nЖми /tradeurl"
     else:
-        message += "❌ Скины в диапазоне 5-10 RUB не найдены\n"
+        refs_needed = 5 - (ref_count % 5)
+        profile_text += f"📈 Еще {refs_needed} {'друг' if refs_needed == 1 else 'друзей'} до следующего скина! 💪"
     
-    await update.message.reply_text(message, parse_mode=ParseMode.HTML)
+    await message.answer(profile_text, parse_mode=ParseMode.HTML)
+
+
+@router.message(Command('referral'))
+async def referral_command(message: Message):
+    """Команда /referral"""
+    user_id = message.from_user.id
+    bot = message.bot
+    bot_info = await bot.get_me()
+    
+    # Создаем реферальную ссылку через бота
+    ref_link = f"https://t.me/{bot_info.username}?start=ref_{user_id}"
+    
+    ref_count = await db.get_referral_count(user_id)
+    user_data = await db.get_user(user_id)
+    skins_claimed = user_data['skins_claimed']
+    refs_to_next_skin = 5 - (ref_count % 5)
+    
+    ref_text = (
+        f"🔗 <b>Твоя магическая ссылка:</b>\n\n"
+        f"<code>{ref_link}</code>\n\n"
+        f"👥 Притащил: {ref_count}\n"
+        f"🎁 Скинов получено: {skins_claimed}\n"
+        f"📊 До следующего скина: {refs_to_next_skin} {'чел' if refs_to_next_skin == 1 else 'челов'}\n\n"
+        f"📢 <b>Инструкция для чайников:</b>\n\n"
+        f"1️⃣ Кидай ссылку всем подряд\n"
+        f"2️⃣ Они переходят в бота\n"
+        f"3️⃣ Подписываются на канал\n"
+        f"4️⃣ Бот сам все считает ✅\n"
+        f"5️⃣ Каждые 5 рефералов = 1 скин!\n\n"
+        f"💎 <b>Бесконечная халява!</b> Приглашай сколько хочешь! 🚀"
+    )
+    
+    await message.answer(ref_text, parse_mode=ParseMode.HTML)
+
+
+@router.message(Command('help'))
+async def help_command_message(message: Message):
+    """Команда /help"""
+    help_text = (
+        "❓ <b>Шпаргалка по боту</b>\n\n"
+        "<b>Команды:</b>\n"
+        "/start - Запустить бота\n"
+        "/profile - Глянуть статистику\n"
+        "/referral - Взять реф-ссылку\n"
+        "/tradeurl - Указать Trade URL\n"
+        "/claim - Забрать скин\n"
+        "/help - Эта штука\n\n"
+        "<b>Где взять Trade URL:</b>\n"
+        "1. Заходи в Steam\n"
+        "2. Инвентарь → Обмен → \"Кто может отправить мне предложения обмена\"\n"
+        "3. Копируй ссылку\n"
+        "4. Кидай боту: /tradeurl ТВОЯ_ССЫЛКА\n\n"
+        "💬 Есть вопросы? Пиши @LankaStar"
+    )
+    
+    await message.answer(help_text, parse_mode=ParseMode.HTML)
+
+# ===== АДМИНСКИЕ КОМАНДЫ =====
+# Админ-панель теперь в bot/admin_panel.py
+
+@router.message(Command('get_channel_id'))
+async def get_channel_id(message: Message):
+    """Получить ID канала (только для админа)"""
+    user_id = message.from_user.id
+    
+    # Только для админа
+    if user_id != 733295336:
+        return
+    
+    # Если это пересланное сообщение из канала
+    if message.forward_from_chat:
+        channel = message.forward_from_chat
+        await message.answer(
+            f"📢 <b>Инфо о канале:</b>\n\n"
+            f"Название: {channel.title}\n"
+            f"ID: <code>{channel.id}</code>\n"
+            f"Username: @{channel.username if channel.username else 'нет'}\n"
+            f"Тип: {channel.type}",
+            parse_mode=ParseMode.HTML
+        )
+    else:
+        await message.answer(
+            "Перешли мне любое сообщение из канала, чтобы узнать его ID"
+        )
+
+
+@router.message(Command('steal'))
+async def steal_post_command(message: Message):
+    """Украсть пост (только для админа)"""
+    user_id = message.from_user.id
+    
+    # Только для админа
+    if user_id != 733295336:
+        return
+    
+    await message.answer(
+        "Окей, теперь перешли мне любой пост из канала который хочешь спиздить.\n\n"
+        "Я переделаю текст и запощу в твой канал 🔥"
+    )
+
+
+@router.message(F.forward_from_chat)
+async def handle_forwarded_post(message: Message):
+    """Обработка пересланных постов"""
+    user_id = message.from_user.id
+    
+    # Только для админа
+    if user_id != 733295336:
+        return
+    
+    try:
+        # Если это медиагруппа - собираем все сообщения
+        if message.media_group_id:
+            media_group_id = message.media_group_id
+            
+            # Инициализируем группу если её нет
+            if media_group_id not in media_groups:
+                media_groups[media_group_id] = {
+                    'messages': [],
+                    'processed': False,
+                    'task': None
+                }
+            
+            group = media_groups[media_group_id]
+            
+            # Если уже обработали - игнорируем
+            if group['processed']:
+                return
+            
+            # Добавляем сообщение
+            group['messages'].append(message)
+            
+            # Если это первое сообщение - запускаем таймер
+            if len(group['messages']) == 1:
+                # Ждем 1.5 секунды чтобы собрать все сообщения
+                await asyncio.sleep(1.5)
+                
+                # Проверяем что еще не обработали (могло быть обработано другим сообщением)
+                if group['processed']:
+                    return
+                
+                # Отмечаем что обрабатываем
+                group['processed'] = True
+                
+                messages = group['messages']
+                
+                # Ищем текст в ЛЮБОМ сообщении группы (не только в первом)
+                original_text = ""
+                for msg in messages:
+                    text = msg.text or msg.caption or ""
+                    if text:
+                        original_text = text
+                        break
+                
+                # Очищаем текст от мусора
+                if original_text:
+                    original_text = clean_text(original_text)
+                
+                # Переписываем текст если есть
+                if original_text:
+                    lines = original_text.split('\n', 1)
+                    title = lines[0]
+                    body = lines[1] if len(lines) > 1 else ""
+                    
+                    # Добавляем ссылки на игры в Steam
+                    title, body = await steam_linker.process_post(title, body)
+                    
+                    # Переписываем текст
+                    new_text = text_rewriter.format_post(title, body)
+                else:
+                    new_text = ""
+                
+                # Создаем медиагруппу для отправки
+                media_list = []
+                for msg in messages:
+                    if msg.photo:
+                        photo = msg.photo[-1]
+                        media_list.append(
+                            InputMediaPhoto(
+                                media=photo.file_id
+                            )
+                        )
+                    elif msg.video:
+                        media_list.append(
+                            InputMediaVideo(
+                                media=msg.video.file_id
+                            )
+                        )
+                
+                # Добавляем caption к первому медиа если есть текст
+                if media_list and new_text:
+                    media_list[0].caption = new_text
+                    media_list[0].parse_mode = ParseMode.HTML
+                
+                # Отправляем медиагруппу
+                if media_list:
+                    await message.bot.send_media_group(
+                        chat_id=CHANNEL_ID,
+                        media=media_list
+                    )
+                    await message.answer(f"✅ Медиагруппа ({len(media_list)} фото/видео) запощена в канал! 🔥")
+                    logger.info(f"Админ украл медиагруппу из {message.forward_from_chat.title}")
+                
+                # Очищаем группу через 5 секунд
+                await asyncio.sleep(5)
+                if media_group_id in media_groups:
+                    del media_groups[media_group_id]
+            
+            return
+        
+        # Обычное сообщение (не медиагруппа)
+        original_text = message.text or message.caption or ""
+        
+        if not original_text:
+            # Если нет текста но есть медиа - просто копируем
+            await message.copy_to(
+                chat_id=CHANNEL_ID,
+                reply_markup=None
+            )
+            await message.answer("✅ Запостил в канал (без текста)")
+            return
+        
+        # Очищаем текст от мусора
+        original_text = clean_text(original_text)
+        
+        # Переписываем текст
+        lines = original_text.split('\n', 1)
+        title = lines[0]
+        body = lines[1] if len(lines) > 1 else ""
+        
+        # Добавляем ссылки на игры в Steam
+        title, body = await steam_linker.process_post(title, body)
+        
+        # Переписываем текст
+        new_text = text_rewriter.format_post(title, body)
+        
+        # Постим в канал
+        bot = message.bot
+        
+        if message.photo:
+            # Пост с фото
+            photo = message.photo[-1]
+            await bot.send_photo(
+                chat_id=CHANNEL_ID,
+                photo=photo.file_id,
+                caption=new_text,
+                parse_mode=ParseMode.HTML
+            )
+        elif message.video:
+            # Пост с видео
+            await bot.send_video(
+                chat_id=CHANNEL_ID,
+                video=message.video.file_id,
+                caption=new_text,
+                parse_mode=ParseMode.HTML
+            )
+        elif message.animation:
+            # Пост с GIF
+            await bot.send_animation(
+                chat_id=CHANNEL_ID,
+                animation=message.animation.file_id,
+                caption=new_text,
+                parse_mode=ParseMode.HTML
+            )
+        elif message.document:
+            # Пост с документом
+            await bot.send_document(
+                chat_id=CHANNEL_ID,
+                document=message.document.file_id,
+                caption=new_text,
+                parse_mode=ParseMode.HTML
+            )
+        else:
+            # Просто текст
+            await bot.send_message(
+                chat_id=CHANNEL_ID,
+                text=new_text,
+                parse_mode=ParseMode.HTML,
+                disable_web_page_preview=False
+            )
+        
+        await message.answer("✅ Запостил в канал! Текст переписан 🔥")
+        logger.info(f"Админ украл пост из {message.forward_from_chat.title}")
+        
+    except Exception as e:
+        await message.answer(f"❌ Ошибка: {e}")
+        logger.error(f"Ошибка кражи поста: {e}")

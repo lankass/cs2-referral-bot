@@ -25,7 +25,12 @@ ENV/
 
 # Logs
 *.log
-logs/
+logs/*.log
+nohup.out
+
+# Userbot sessions
+*.session
+*.session-journal
 
 # OS
 .DS_Store

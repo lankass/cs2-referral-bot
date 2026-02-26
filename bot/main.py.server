@@ -1,0 +1,180 @@
+import logging
+import asyncio
+import sys
+import os
+from datetime import datetime
+
+from aiogram import Bot, Dispatcher
+from aiogram.enums import ParseMode
+from aiogram.client.default import DefaultBotProperties
+from aiogram.types import BotCommand
+from apscheduler.schedulers.asyncio import AsyncIOScheduler
+
+# Добавляем корневую директорию в путь
+sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+
+# Импорты из нашего проекта
+from config.settings import BOT_TOKEN, CHANNEL_ID, NEWS_POST_INTERVAL_MINUTES
+from database.db import Database
+from bot.handlers import router
+from bot.news_poster import NewsPoster
+from bot.middleware import SubscriptionMiddleware
+from bot import admin_panel
+
+# Настройка логирования
+log_dir = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), 'logs')
+os.makedirs(log_dir, exist_ok=True)
+log_file = os.path.join(log_dir, 'bot.log')
+
+logging.basicConfig(
+    format='%(asctime)s - %(name)s - %(levelname)s - %(message)s',
+    level=logging.INFO,
+    handlers=[
+        logging.FileHandler(log_file),
+        logging.StreamHandler()
+    ]
+)
+logger = logging.getLogger(__name__)
+
+# Глобальные объекты
+db = Database()
+news_poster = NewsPoster()
+
+async def post_news_job(bot: Bot):
+    """Периодический постинг новостей"""
+    try:
+        # Чередуем новости и промо (50/50)
+        import random
+        if random.random() < 0.5:  # 50% шанс промо-поста
+            message = await news_poster.create_promo_post()
+            # Промо без картинки
+            await bot.send_message(
+                chat_id=CHANNEL_ID,
+                text=message,
+                parse_mode=ParseMode.HTML
+            )
+            logger.info("Промо-пост опубликован")
+        else:
+            # Получаем случайную новость
+            news = await news_poster.get_random_news()
+            message = news_poster.format_news_message(news)
+            
+            # Отправляем с картинкой если есть
+            if news.get('image'):
+                try:
+                    await bot.send_photo(
+                        chat_id=CHANNEL_ID,
+                        photo=news['image'],
+                        caption=message,
+                        parse_mode=ParseMode.HTML
+                    )
+                    logger.info(f"Новость с картинкой опубликована: {news['title']}")
+                except Exception as e:
+                    logger.error(f"Ошибка отправки картинки: {e}")
+                    # Пробуем без картинки
+                    await bot.send_message(
+                        chat_id=CHANNEL_ID,
+                        text=message,
+                        parse_mode=ParseMode.HTML,
+                        disable_web_page_preview=False
+                    )
+                    logger.info(f"Новость без картинки опубликована: {news['title']}")
+            else:
+                await bot.send_message(
+                    chat_id=CHANNEL_ID,
+                    text=message,
+                    parse_mode=ParseMode.HTML,
+                    disable_web_page_preview=False
+                )
+                logger.info(f"Новость опубликована: {news['title']}")
+                
+    except Exception as e:
+        logger.error(f"Ошибка при постинге новостей: {e}")
+
+async def on_startup(bot: Bot):
+    """Действия при запуске бота"""
+    logger.info("Инициализация базы данных...")
+    await db.init_db()
+    logger.info("База данных инициализирована")
+    
+    # Очищаем старые записи о новостях
+    await db.cleanup_old_news()
+    logger.info("Старые записи о новостях очищены")
+
+async def on_shutdown(bot: Bot):
+    """Действия при остановке бота"""
+    logger.info("Бот останавливается...")
+
+async def main():
+    """Главная функция"""
+    logger.info("Запуск бота...")
+    
+    # Создаем бота с настройками по умолчанию
+    bot = Bot(
+        token=BOT_TOKEN,
+        default=DefaultBotProperties(parse_mode=ParseMode.HTML)
+    )
+    
+    # Создаем диспетчер
+    dp = Dispatcher()
+    
+    # Регистрируем middleware для проверки подписки
+    dp.message.middleware(SubscriptionMiddleware())
+    dp.callback_query.middleware(SubscriptionMiddleware())
+    
+    # Регистрируем роутеры с обработчиками (ВАЖНО: admin_panel первым!)
+    dp.include_router(admin_panel.router)
+    dp.include_router(router)
+    
+    # Регистрируем startup и shutdown хуки
+    dp.startup.register(on_startup)
+    dp.shutdown.register(on_shutdown)
+    
+    # Настраиваем планировщик задач
+    scheduler = AsyncIOScheduler()
+    
+    # Добавляем задачу постинга новостей
+    scheduler.add_job(
+        post_news_job,
+        'interval',
+        hours=NEWS_POST_INTERVAL_MINUTES,
+        args=[bot],
+        id='post_news',
+        replace_existing=True
+    )
+    
+    scheduler.start()
+    logger.info(f"Автопостинг новостей настроен (каждые {NEWS_POST_INTERVAL_MINUTES} минут)")
+    
+    # Устанавливаем команды бота (меню)
+    logger.info("Устанавливаю команды бота в меню...")
+    try:
+        await bot.set_my_commands([
+            BotCommand(command="start", description="🚀 Запустить бота"),
+            BotCommand(command="profile", description="📊 Мой профиль"),
+            BotCommand(command="referral", description="🔗 Реферальная ссылка"),
+            BotCommand(command="tradeurl", description="🔗 Указать Trade URL"),
+            BotCommand(command="claim", description="🎁 Получить скин"),
+            BotCommand(command="help", description="❓ Помощь"),
+        ])
+        logger.info("✅ Команды бота установлены в меню!")
+    except Exception as e:
+        logger.error(f"❌ Ошибка установки команд: {e}")
+    
+    logger.info("Бот успешно запущен и готов к работе!")
+    
+    try:
+        # Запускаем polling
+        await dp.start_polling(bot, allowed_updates=dp.resolve_used_update_types())
+    finally:
+        # Останавливаем планировщик
+        scheduler.shutdown()
+        await bot.session.close()
+
+if __name__ == '__main__':
+    try:
+        asyncio.run(main())
+    except KeyboardInterrupt:
+        logger.info("Бот остановлен пользователем")
+    except Exception as e:
+        logger.error(f"Критическая ошибка: {e}")

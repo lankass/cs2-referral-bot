@@ -1,17 +1,24 @@
 import asyncio
+import sys
+import os
+
+# Добавляем корневую директорию в путь
+sys.path.insert(0, os.path.abspath(os.path.join(os.path.dirname(__file__), '..')))
+
 from bot.news_poster import NewsPoster
-from telegram import Bot
-from telegram.constants import ParseMode
+from aiogram import Bot
+from aiogram.enums import ParseMode
 
 async def test_post():
-    bot = Bot('8592101404:AAGgqR2p1Ml8eYIwzJENzYaoCOUt1KYdbNg')
+    bot = Bot(token='8592101404:AAGgqR2p1Ml8eYIwzJENzYaoCOUt1KYdbNg')
     news_poster = NewsPoster()
     
     # Получаем случайную новость
     news = await news_poster.get_random_news()
     message = news_poster.format_news_message(news)
     
-    print(f"Отправляю новость:\n{message}\n")
+    print(f"Новость: {news['title']}\n")
+    print(f"Текст:\n{message}\n")
     
     # Отправляем в канал
     await bot.send_message(
@@ -21,5 +28,7 @@ async def test_post():
         disable_web_page_preview=False
     )
     print('✅ Новость опубликована!')
+    
+    await bot.session.close()
 
 asyncio.run(test_post())
